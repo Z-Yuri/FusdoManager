@@ -1,58 +1,72 @@
-# Fusdo Manager — Auto-Follow Multi-Comptes Dofus Unity (Windows 11)
+# Fusdo Manager v3
 
-Utilitaire natif ultra-léger de synchronisation multi-comptes (jusqu'à **8 fenêtres**) pour **Dofus Unity** sous **Windows 11**, écrit exclusivement avec la bibliothèque standard Python et l'API Win32 native (`0` dépendance externe à l'exécution).
+Petit logiciel Windows qui reproduit vos clics d'une fenêtre **Dofus Unity** sur vos autres personnages (jusqu'à 8 fenêtres).
 
----
+> **Attention :** les outils qui dupliquent ou automatisent les clics peuvent être contraires aux conditions d'utilisation d'Ankama et entraîner une sanction. Vérifiez-les avant usage ; vous utilisez ce logiciel à vos risques.
 
-## Architecture & Performances Système
+## Où trouver l'exécutable
 
-- **Zéro hook bloquant `WH_MOUSE_LL` (`pynput` supprimé)** : utilise **Win32 Raw Input (`WM_INPUT`)** asynchrone sur une fenêtre message-only (`HWND_MESSAGE`). Le noyau Windows ne bloque jamais votre curseur matériel ni DWM sur le GIL ou le Garbage Collector Python.
-- **Coupure totale en Pause** : dès que le script est mis en pause (`F1`..`F12` ou bouton UI), `RegisterRawInputDevices(RIDEV_REMOVE)` déconnecte intégralement l'écoute souris auprès de Windows (`0` message souris reçu).
-- **0,00 % CPU au repos** : interface native `tkinter.ttk` thème sombre Windows 11 sans aucun timer `.after()` périodique en arrière-plan, et résolution timer `1 ms` activée uniquement pendant les quelques centaines de millisecondes d'une réplication effective.
-- **Aucun Leader fixe** : cliquez depuis **n'importe quelle fenêtre Dofus active**, elle sert instantanément de source et toutes les autres fenêtres actives répliquent l'action.
-
----
-
-## Modes de Réplication
-
-1. **Déplacement dispersé** (`Ctrl + Clic` par défaut) : répartit les suiveurs sur des cellules isométriques adjacentes distinctes sans jamais cliquer sur la case du personnage source, sans empilement sur les bords et sans déborder dans le HUD (barre de sorts / chat).
-2. **Changement de carte / Interaction exacte** (`Alt + Clic` par défaut) : projette proportionnellement le clic au même point relatif exact (avec micro-randomisation bornée), quelle que soit la résolution de chaque écran (FHD, QHD, 4K, 21:9).
-3. **Série de clics** (`Tab + Clics` par défaut) : maintenez la touche, enchaînez plusieurs clics sur la fenêtre source, puis relâchez la touche pour rejouer toute la séquence en round-robin sur les suiveurs. Vos pauses entre clics sont conservées, jusqu'au plafond « Pause série » (0,5 à 5 s).
-
-Si la fenêtre d'un personnage ne peut pas être activée, son clic n'est **pas** envoyé et la bannière l'indique. Un clic fait pendant une réplication en cours est ignoré et signalé.
-
----
-
-## Utilisation
-
-### Option 1 : Lancer depuis Python (aucun package tiers requis)
-```powershell
-py main.py
+```text
+dist\FusdoManager_v3\FusdoManager_v3.exe
 ```
 
-### Option 2 : Compiler et lancer l'exécutable autonome (`--onedir`)
+Le dossier `dist` n'est pas stocké dans ce dépôt. Pour le générer après avoir téléchargé le code (Windows et Python 3.14 recommandés) :
+
 ```powershell
 py -m pip install -r requirements.txt
 py build_exe.py
 ```
-Lancez ensuite :
-```text
-dist\FusdoManager_v3\FusdoManager_v3.exe
-```
-Le dossier `FusdoManager_v3` doit rester entier : l'exécutable a besoin de `_internal`.
 
-L'application ne demande plus les droits administrateur. Si Dofus est lui-même lancé en administrateur, la bannière vous invite à relancer Fusdo Manager de la même façon.
+Gardez le dossier `FusdoManager_v3` **entier** : l'exécutable a besoin du dossier `_internal` placé à côté de lui.
 
-### Tests
+Pour lancer le logiciel sans le compiler : `py main.py` (aucun paquet à installer).
+
+## Démarrage rapide
+
+1. Ouvrez vos fenêtres Dofus et connectez vos personnages.
+2. Lancez `FusdoManager_v3.exe`, puis cliquez sur **Scanner / Rafraîchir**.
+3. Cochez **Actif** pour les personnages à synchroniser.
+4. Vérifiez chaque personnage avec **Test Clic** (un vrai clic est envoyé au centre de sa fenêtre).
+5. Jouez depuis n'importe quelle fenêtre active avec les touches ci-dessous.
+
+| Action | Touche par défaut | Effet sur les autres personnages |
+|---|---|---|
+| Déplacement | `Ctrl` + clic | Ils vont sur des cases voisines de la vôtre |
+| Changement de carte, interaction | `Alt` + clic | Ils cliquent au même endroit |
+| Série de clics | Maintenir `Tab`, cliquer, relâcher | Toute la série est rejouée au relâchement |
+| Pause / reprise | `F1` | Coupe ou réactive le logiciel |
+
+Toutes les touches se changent en bas de la fenêtre.
+
+## Réglages
+
+- **Dispersion** : distance entre les personnages lors d'un déplacement (1 à 3 cases).
+- **Bascule** : attente après chaque changement de fenêtre (50 à 1000 ms). À augmenter si des clics se perdent.
+- **Pause série** : durée maximale conservée entre deux clics d'une série (0,5 à 5 s).
+
+L'ordre des personnages et la case « Actif » sont mémorisés.
+
+## En cas de problème
+
+| Message ou symptôme | Solution |
+|---|---|
+| Aucune fenêtre détectée | Connectez vos personnages, puis **Scanner / Rafraîchir** |
+| « Clic non envoyé à… » | La fenêtre n'a pas pu passer devant : augmentez **Bascule** |
+| « Clic ignoré… » | Attendez la fin de la réplication en cours |
+| « Dofus tourne en administrateur » | Lancez aussi Fusdo Manager en administrateur |
+| « F1 déjà utilisé » | Choisissez une autre touche **Pause On/Off** |
+
+Réglages et journal : `%APPDATA%\FusdoManager` (`config.json` et `fusdo_manager.log`).
+
+## Pour les développeurs
+
+Python standard et API Win32 uniquement ; PyInstaller ne sert qu'à la compilation.
+
+- `src/core` : envoi des clics, fenêtres, dispersion, API Win32
+- `src/input` : capture souris et clavier (Raw Input), raccourci global
+- `src/gui` : interface tkinter
+- `src/utils` : configuration et journal
+
 ```powershell
 py tests/test_app.py
 ```
-
----
-
-## Configuration & Journaux
-
-- **Personnages mémorisés** : l'ordre et la case « Actif » sont retrouvés au prochain lancement, par nom de personnage.
-- **Configuration persistante atomique** : `%APPDATA%\FusdoManager\config.json` (importe automatiquement un éventuel ancien `config_v2.json` au premier lancement).
-- **Journaux rotatifs** : `%APPDATA%\FusdoManager\fusdo_manager.log` (limité à `512 Ko × 2`).
-- **Anti-conflit automatique** : changer une touche combo dans l'interface permute automatiquement toute touche déjà utilisée par un autre mode afin d'éviter tout conflit silencieux. La touche globale Pause (`F1` à `F12`) est ré-enregistrée à chaud auprès de Windows.
