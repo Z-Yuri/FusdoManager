@@ -4,7 +4,7 @@ Détecte, ordonne et maintient jusqu'à 8 fenêtres Dofus Unity sans course crit
 """
 
 import threading
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from .win32_api import (
     WNDENUMPROC,
@@ -52,6 +52,11 @@ class DofusAccount:
             return parts[0], "Inconnu"
         return f"Fenêtre {self.hwnd}", "Dofus"
 
+    @property
+    def is_identified(self) -> bool:
+        """True si le titre contient un vrai nom de personnage (faux sur l'écran de connexion)."""
+        return self.character_class not in ("Inconnu", "Dofus") and not self.character_name.lower().startswith("dofus")
+
     def is_alive(self) -> bool:
         """Vérifie si le HWND existe toujours sous Windows."""
         return bool(self.hwnd and user32.IsWindow(self.hwnd))
@@ -98,6 +103,41 @@ class WindowManager:
         self._lock = threading.RLock()
         self._accounts: List[DofusAccount] = []
         self._hwnd_map: Dict[int, DofusAccount] = {}
+        # Ordre et état actif mémorisés par nom de personnage, y compris ceux non connectés
+        self._preferences: List[Dict[str, Any]] = []
+
+    def set_preferences(self, preferences: Sequence[Dict[str, Any]]) -> None:
+        """Charge l'ordre et l'état actif mémorisés, appliqués aux personnages au prochain scan."""
+        with self._lock:
+            self._preferences = [dict(p) for p in preferences]
+
+    def export_preferences(self) -> List[Dict[str, Any]]:
+        """Fusionne l'état actuel dans les préférences sans perdre la place des personnages absents."""
+        with self._lock:
+            present: Dict[str, bool] = {}
+            for acc in self._accounts:
+                if acc.is_identified:
+                    present.setdefault(acc.character_name, acc.is_active)
+            current = iter([{"name": name, "active": active} for name, active in present.items()])
+            merged = [next(current) if p["name"] in present else p for p in self._preferences]
+            merged.extend(current)
+            self._preferences = merged
+            return [dict(p) for p in merged]
+
+    def _apply_preferences(self, accounts: List[DofusAccount], new_hwnds: set[int]) -> List[DofusAccount]:
+        """Restaure l'état des personnages nouvellement identifiés, puis l'ordre mémorisé."""
+        ranks = {p["name"]: rank for rank, p in enumerate(self._preferences)}
+        restored = False
+        for acc in accounts:
+            if acc.hwnd in new_hwnds and acc.is_identified and acc.character_name in ranks:
+                acc.is_active = bool(self._preferences[ranks[acc.character_name]]["active"])
+                restored = True
+        if not restored:
+            return accounts
+        return sorted(
+            accounts,
+            key=lambda acc: ranks.get(acc.character_name, len(ranks)) if acc.is_identified else len(ranks),
+        )
 
     @property
     def accounts(self) -> List[DofusAccount]:
@@ -153,29 +193,31 @@ class WindowManager:
 
         with self._lock:
             updated: List[DofusAccount] = []
-            seen_hwnds: set[int] = set()
+            new_hwnds: set[int] = set()
 
             # Conserver l'ordre personnalisé et l'état actif/muet des comptes déjà connus
             for acc in self._accounts:
                 if acc.hwnd in found_map and acc.is_alive():
                     title, _, _ = found_map.pop(acc.hwnd)
+                    previous_name = acc.character_name
                     acc.update_title(title)
+                    if acc.character_name != previous_name:
+                        new_hwnds.add(acc.hwnd)
                     updated.append(acc)
-                    seen_hwnds.add(acc.hwnd)
 
             for hwnd, (title, proc_name, cls_name) in found_map.items():
-                if hwnd not in seen_hwnds:
-                    updated.append(
-                        DofusAccount(
-                            hwnd=hwnd,
-                            title=title,
-                            process_name=proc_name,
-                            class_name=cls_name,
-                            is_active=True,
-                        )
+                new_hwnds.add(hwnd)
+                updated.append(
+                    DofusAccount(
+                        hwnd=hwnd,
+                        title=title,
+                        process_name=proc_name,
+                        class_name=cls_name,
+                        is_active=True,
                     )
+                )
 
-            updated = updated[: self.MAX_ACCOUNTS]
+            updated = self._apply_preferences(updated, new_hwnds)[: self.MAX_ACCOUNTS]
             self._accounts = updated
             self._hwnd_map = {acc.hwnd: acc for acc in updated}
             return list(self._accounts)
@@ -204,11 +246,6 @@ class WindowManager:
         with self._lock:
             candidates = [acc for acc in self._accounts if acc.is_active]
         return sum(1 for acc in candidates if acc.is_alive())
-
-    def has_active_accounts(self) -> bool:
-        """Indique rapidement si au moins un compte Dofus actif est enregistré."""
-        with self._lock:
-            return any(acc.is_active for acc in self._accounts)
 
     def move_account(self, from_idx: int, to_idx: int) -> bool:
         """Réorganise atomiquement l'ordre d'un compte dans la liste."""

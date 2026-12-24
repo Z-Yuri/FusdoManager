@@ -4,7 +4,7 @@ Gestionnaire d'entrées Win32 natif et asynchrone pour Fusdo Manager (zéro pynp
 Architecture haute performance :
 - Remplace le hook synchrone bloquant `WH_MOUSE_LL` par **Win32 Raw Input (`WM_INPUT`)** sur une fenêtre
   message-only (`HWND_MESSAGE`) : le noyau Windows ne bloque JAMAIS le curseur matériel ni DWM sur Python.
-- **Zéro allocation par événement** : réutilise une unique structure `MSG` et `RAWINPUT_MOUSE` pré-allouée,
+- **Zéro allocation par événement** : réutilise une unique structure `MSG` et `RAWINPUT` pré-allouée,
   appelle systématiquement `DefWindowProcW` pour libérer `HRAWINPUT` et ignore immédiatement les mouvements.
 - **Désactivation réelle en pause** : appelle `RegisterRawInputDevices(RIDEV_REMOVE)` dès que le script
   est mis en pause (`is_enabled == False`), réduisant le flux de messages souris reçus par le processus à 0.
@@ -91,12 +91,9 @@ _CANONICAL_COMBO_VK: Dict[int, int] = {
 FUNCTION_KEY_VKS: Dict[str, int] = {f"F{i}": 0x6F + i for i in range(1, 13)}
 
 
-def compress_inter_click_delay(raw_dt: float) -> float:
-    """Préserve les enchaînements rapides (< 350 ms) et compresse les pauses longues pour un replay fluide."""
-    dt = max(0.0, float(raw_dt))
-    if dt <= 0.35:
-        return max(0.030, dt)
-    return min(0.65, 0.35 + (dt - 0.35) * 0.30)
+def clamp_inter_click_delay(raw_dt: float, max_pause_s: float) -> float:
+    """Conserve la pause réellement faite entre deux clics, plafonnée par le réglage « Pause max série »."""
+    return max(0.030, min(max_pause_s, float(raw_dt)))
 
 
 class InputManager:
@@ -111,12 +108,15 @@ class InputManager:
         on_toggle_callback: Optional[Callable[[bool], None]] = None,
         on_sequence_callback: Optional[Callable[[int, str], None]] = None,
         on_hotkey_status_callback: Optional[Callable[[str, bool], None]] = None,
+        on_click_ignored_callback: Optional[Callable[[], None]] = None,
     ):
         self.wm = window_manager
         self.engine = click_engine
         self.on_toggle_callback = on_toggle_callback
         self.on_sequence_callback = on_sequence_callback
         self.on_hotkey_status_callback = on_hotkey_status_callback
+        self.on_click_ignored_callback = on_click_ignored_callback
+        self.sequence_max_pause_s: float = 2.0
 
         self._config_lock = threading.RLock()
         self.move_key_name: str = "Ctrl"
@@ -484,6 +484,18 @@ class InputManager:
             except Exception:
                 logger.exception("Erreur dans on_sequence_callback")
 
+    def _notify_click_ignored(self) -> None:
+        if self.on_click_ignored_callback is not None:
+            try:
+                self.on_click_ignored_callback()
+            except Exception:
+                logger.exception("Erreur dans on_click_ignored_callback")
+
+    def _is_any_combo_key_down(self) -> bool:
+        with self._config_lock:
+            combo_vks = (self.map_key_vk, self.move_key_vk, self.seq_key_vk)
+        return any(self.is_key_down(vk) for vk in combo_vks)
+
     def _flush_sequence_if_released(
         self,
     ) -> Optional[Tuple[int, Tuple[Tuple[float, float, float], ...]]]:
@@ -497,10 +509,13 @@ class InputManager:
         if self.is_key_down(seq_vk):
             return None
 
+        # À lire AVANT de prendre `_state_lock` : `is_key_down()` prend ce même verrou non réentrant
+        left_button_down = is_key_pressed(VK_LBUTTON)
+
         result: Optional[Tuple[int, Tuple[Tuple[float, float, float], ...]]] = None
         with self._state_lock:
             if self._seq_pending_down:
-                if not self.is_key_down(VK_LBUTTON):
+                if not left_button_down:
                     self._seq_pending_release_ticks += 1
                     if self._seq_pending_release_ticks >= 4:
                         self._seq_pending_down = False
@@ -564,6 +579,8 @@ class InputManager:
             with self._state_lock:
                 self._pending_click = None
                 self._seq_pending_down = False
+            if pressed and self.engine.is_enabled and self._is_any_combo_key_down():
+                self._notify_click_ignored()
             return
 
         if pressed:
@@ -636,7 +653,7 @@ class InputManager:
                         delay_s = (
                             0.0
                             if not self._seq_clicks
-                            else compress_inter_click_delay(now - self._seq_last_ts)
+                            else clamp_inter_click_delay(now - self._seq_last_ts, self.sequence_max_pause_s)
                         )
                         self._seq_clicks.append((px, py, delay_s))
                         self._seq_last_ts = now
@@ -648,4 +665,5 @@ class InputManager:
                 self._notify_sequence(notify_count, "recording")
             elif click_to_enqueue is not None:
                 shwnd, cx, cy, mode = click_to_enqueue
-                self.engine.enqueue_click(shwnd, cx, cy, mode)
+                if not self.engine.enqueue_click(shwnd, cx, cy, mode) and self.engine.is_enabled:
+                    self._notify_click_ignored()

@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .logger import get_app_data_dir, get_logger
 
@@ -28,7 +28,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "switch_settle_ms": 50,
     "click_hold_ms": 8,
     "stagger_ms": 2,
+    "sequence_max_pause_ms": 2000,
+    "accounts": [],
 }
+
+MAX_SAVED_ACCOUNTS = 64
 
 
 def normalize_combo_key(value: Any, fallback: str) -> str:
@@ -55,6 +59,18 @@ def normalize_toggle_key(value: Any, fallback: str = "F1") -> str:
         if clean in VALID_TOGGLE_KEYS:
             return clean
     return fallback
+
+
+def sanitize_accounts(value: Any) -> List[Dict[str, Any]]:
+    """Valide la liste `[{"name": str, "active": bool}]` (ordre et état mémorisés des personnages)."""
+    result: List[Dict[str, Any]] = []
+    seen = set()
+    for item in value if isinstance(value, list) else []:
+        name = item.get("name") if isinstance(item, dict) else None
+        if isinstance(name, str) and name.strip() and name not in seen:
+            seen.add(name)
+            result.append({"name": name, "active": item.get("active") is not False})
+    return result[:MAX_SAVED_ACCOUNTS]
 
 
 def sanitize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -96,6 +112,14 @@ def sanitize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         cfg["stagger_ms"] = max(0, min(100, int(round(float(raw.get("stagger_ms", 2))))))
     except (TypeError, ValueError):
         cfg["stagger_ms"] = 2
+
+    try:
+        pause_ms = int(round(float(raw.get("sequence_max_pause_ms", 2000))))
+        cfg["sequence_max_pause_ms"] = max(500, min(5000, pause_ms))
+    except (TypeError, ValueError, OverflowError):
+        cfg["sequence_max_pause_ms"] = 2000
+
+    cfg["accounts"] = sanitize_accounts(raw.get("accounts"))
 
     return cfg
 

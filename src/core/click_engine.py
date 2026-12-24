@@ -5,6 +5,7 @@ Garanties performance & thread-safety :
 - Worker thread unique persistant (0 création de thread par clic, 0 réveil au repos)
 - Timer haute résolution (1 ms) activé UNIQUEMENT pendant une réplication effective (`with high_res_timer():`)
 - Relâchement matériel vérifié avant chaque clic suiveur (protège contre l'auto-repeat clavier en cours de boucle)
+- Aucun clic envoyé si la fenêtre cible n'est pas réellement au premier plan (sinon compte ignoré et signalé)
 - Test Clic exécuté de manière asynchrone sur le worker (zéro gel du thread GUI Tkinter)
 - Factorisation propre entre clic unitaire (`move` / `map_change`) et séquence (`replicate_sequence`)
 """
@@ -21,6 +22,7 @@ from .win32_api import (
     SW_RESTORE,
     bring_window_to_top,
     get_cursor_position,
+    get_foreground_window,
     high_res_timer,
     release_all_modifiers,
     send_hardware_click,
@@ -46,6 +48,7 @@ class ClickEngine:
         stagger_ms: float = 2.0,
         on_sequence_done: Optional[Callable[[], None]] = None,
         on_test_click_done: Optional[Callable[[str, bool], None]] = None,
+        on_targets_skipped: Optional[Callable[[Tuple[str, ...]], None]] = None,
     ):
         self.wm = window_manager
         self.is_enabled: bool = True
@@ -58,6 +61,9 @@ class ClickEngine:
         self.stagger_ms: float = max(0.0, float(stagger_ms))
         self.on_sequence_done = on_sequence_done
         self.on_test_click_done = on_test_click_done
+        self.on_targets_skipped = on_targets_skipped
+        # Comptes ignorés pendant la réplication en cours (accédé uniquement sous `_lock`)
+        self._skipped_names: List[str] = []
 
         self._lock = threading.Lock()
         self.is_replicating: bool = False
@@ -222,20 +228,56 @@ class ClickEngine:
         max_y = max(min_y, rect["y"] + rect["height"] - 3)
         return max(min_x, min(max_x, base_x + jx)), max(min_y, min(max_y, base_y + jy))
 
+    def _is_interrupted(self) -> bool:
+        return self._stop_event.is_set() or not self.is_enabled
+
+    def _focus_target(self, hwnd: int, settle_s: float) -> bool:
+        """
+        Met `hwnd` au premier plan (2 essais). L'état est vérifié APRÈS le délai de bascule, car
+        Windows peut activer la fenêtre avec un léger retard sur SetForegroundWindow.
+        """
+        for _ in range(2):
+            bring_window_to_top(hwnd)
+            if settle_s > 0 and not self._interruptible_sleep(settle_s):
+                return False
+            if get_foreground_window() == hwnd:
+                return True
+        return False
+
+    def _report_skipped_targets(self) -> None:
+        """Signale une seule fois par réplication les comptes qui n'ont pas pu recevoir le clic."""
+        if not self._skipped_names:
+            return
+        names = tuple(dict.fromkeys(self._skipped_names))
+        self._skipped_names.clear()
+        logger.warning("Clic non envoyé, fenêtre impossible à activer : %s", ", ".join(names))
+        if self.on_targets_skipped is not None:
+            try:
+                self.on_targets_skipped(names)
+            except Exception:
+                logger.exception("Erreur dans on_targets_skipped")
+
     def _perform_target_click(
         self,
-        target_hwnd: int,
+        target: DofusAccount,
         target_x: int,
         target_y: int,
         base_settle_s: float,
         base_hold_ms: float,
     ) -> bool:
-        """Bascule sur `target_hwnd`, s'assure qu'aucun modificateur n'est actif et clique."""
-        bring_window_to_top(target_hwnd)
+        """
+        Bascule sur `target`, s'assure qu'aucun modificateur n'est actif et clique.
+        Si la fenêtre ne passe pas au premier plan, le compte est ignoré : cliquer quand même
+        enverrait le clic à un autre personnage. Retourne False uniquement si interrompu.
+        """
+        settle_s = 0.0
         if base_settle_s > 0:
             settle_s = max(0.005, base_settle_s * random.uniform(0.90, 1.15) + random.uniform(0.0, 0.003))
-            if not self._interruptible_sleep(settle_s):
+        if not self._focus_target(target.hwnd, settle_s):
+            if self._is_interrupted():
                 return False
+            self._skipped_names.append(target.character_name)
+            return True
 
         # Vérifie et relâche tout modificateur ré-enfoncé par l'auto-repeat matériel clavier
         release_all_modifiers()
@@ -263,7 +305,7 @@ class ClickEngine:
             raw_x, raw_y = coords_per_target[idx]
             tx, ty = self._apply_jitter(raw_x, raw_y, t_rect, max_jitter)
 
-            if not self._perform_target_click(target.hwnd, tx, ty, base_settle_s, base_hold_ms):
+            if not self._perform_target_click(target, tx, ty, base_settle_s, base_hold_ms):
                 return False
 
             if base_stagger_s > 0 and not (is_final_pass and idx == last_idx):
@@ -376,6 +418,7 @@ class ClickEngine:
                 finally:
                     self._restore_initial_window(source.hwnd, orig_cursor, base_settle_s)
         finally:
+            self._report_skipped_targets()
             self.is_replicating = False
             self._lock.release()
 
@@ -455,6 +498,7 @@ class ClickEngine:
                     self._restore_initial_window(source.hwnd, orig_cursor, base_settle_s)
         finally:
             if lock_acquired:
+                self._report_skipped_targets()
                 self.is_replicating = False
                 self._lock.release()
             if self.on_sequence_done is not None:
@@ -484,8 +528,9 @@ class ClickEngine:
 
             with high_res_timer():
                 try:
-                    bring_window_to_top(account.hwnd)
-                    time.sleep(0.025)
+                    if not self._focus_target(account.hwnd, max(0.025, self.switch_settle_ms / 1000.0)):
+                        logger.warning("Clic de test annulé : fenêtre de %s non activée", account.character_name)
+                        return False
                     clicked = send_hardware_click(sx, sy, hold_ms=max(self.click_hold_ms, 15.0))
                     time.sleep(0.015)
                 finally:

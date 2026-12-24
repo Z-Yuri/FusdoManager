@@ -24,6 +24,7 @@ logger = get_logger("win32_api")
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 try:
     winmm = ctypes.WinDLL("winmm", use_last_error=True)
@@ -44,11 +45,12 @@ SW_RESTORE = 9
 MONITOR_DEFAULTTONEAREST = 2
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+TOKEN_QUERY = 0x0008
+TOKEN_ELEVATION_CLASS = 20
+ERROR_ACCESS_DENIED = 5
 
 HWND_MESSAGE = wintypes.HWND(-3)
 
-WM_DESTROY = 0x0002
-WM_QUIT = 0x0012
 WM_INPUT = 0x00FF
 WM_HOTKEY = 0x0312
 WM_APP = 0x8000
@@ -93,7 +95,6 @@ VK_MENU_MASK = 0xE8
 FUSDO_EXTRA_INFO = 0x46555344
 
 EXTENDED_VKS = frozenset({VK_RCONTROL, VK_RMENU})
-ALT_VKS = frozenset({VK_LMENU, VK_RMENU, VK_MENU})
 
 # Paires (spécifiques gauche/droite) puis touches simples pour éviter les doublons KEYUP
 SPECIFIC_MODIFIER_GROUPS: Tuple[Tuple[int, int, int], ...] = (
@@ -214,10 +215,6 @@ class RAWINPUT(ctypes.Structure):
         ("header", RAWINPUTHEADER),
         ("data", _RAWINPUT_UNION),
     ]
-
-
-# Alias rétrocompatible
-RAWINPUT_MOUSE = RAWINPUT
 
 
 # --- Déclarations strictes des signatures Win32 64-bit ---
@@ -348,15 +345,6 @@ user32.UnregisterHotKey.restype = wintypes.BOOL
 user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
 user32.GetMessageW.restype = ctypes.c_int
 
-user32.PeekMessageW.argtypes = [
-    ctypes.POINTER(wintypes.MSG),
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.UINT,
-    wintypes.UINT,
-]
-user32.PeekMessageW.restype = wintypes.BOOL
-
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
 
@@ -376,6 +364,21 @@ kernel32.QueryFullProcessImageNameW.argtypes = [
     ctypes.POINTER(wintypes.DWORD),
 ]
 kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+
+advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+
+advapi32.GetTokenInformation.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+advapi32.GetTokenInformation.restype = wintypes.BOOL
 
 if winmm is not None:
     winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
@@ -485,6 +488,39 @@ def get_window_process_name(hwnd: int) -> str:
         if kernel32.QueryFullProcessImageNameW(h_proc, 0, buff, ctypes.byref(size)):
             return os.path.basename(buff.value)
         return ""
+    finally:
+        kernel32.CloseHandle(h_proc)
+
+
+def _is_process_elevated(h_proc: int) -> bool:
+    """Indique si le processus tourne en administrateur (accès au jeton refusé = plus privilégié que nous)."""
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(h_proc, TOKEN_QUERY, ctypes.byref(token)):
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    try:
+        elevated = wintypes.DWORD()
+        size = wintypes.DWORD()
+        ok = advapi32.GetTokenInformation(
+            token, TOKEN_ELEVATION_CLASS, ctypes.byref(elevated), ctypes.sizeof(elevated), ctypes.byref(size)
+        )
+        return bool(ok and elevated.value)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def needs_admin_for_window(hwnd: int) -> bool:
+    """True si la fenêtre tourne en administrateur alors que Fusdo Manager non (Windows bloque alors les clics)."""
+    if _is_process_elevated(kernel32.GetCurrentProcess()):
+        return False
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value == 0:
+        return False
+    h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not h_proc:
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    try:
+        return _is_process_elevated(h_proc)
     finally:
         kernel32.CloseHandle(h_proc)
 

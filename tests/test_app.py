@@ -49,7 +49,7 @@ from src.core.win32_api import (
 )
 from src.core.window_manager import DofusAccount, WindowManager
 from src.gui.app import FusdoApp
-from src.input.hook_manager import FUNCTION_KEY_VKS, InputManager, compress_inter_click_delay
+from src.input.hook_manager import FUNCTION_KEY_VKS, InputManager, clamp_inter_click_delay
 from src.utils.config import ConfigManager, sanitize_config
 
 
@@ -412,8 +412,9 @@ class TestInputManagerAndWorkerEngine(unittest.TestCase):
         inp = InputManager(self.wm, self.engine)
         inp.set_seq_key_by_name("Shift")
 
-        self.assertEqual(compress_inter_click_delay(0.005), 0.030)
-        self.assertLessEqual(compress_inter_click_delay(8.0), 0.65)
+        self.assertEqual(clamp_inter_click_delay(0.005, 2.0), 0.030)
+        self.assertEqual(clamp_inter_click_delay(1.4, 2.0), 1.4)
+        self.assertEqual(clamp_inter_click_delay(8.0, 2.0), 2.0)
 
         brought = []
         clicks = []
@@ -445,6 +446,8 @@ class TestInputManagerAndWorkerEngine(unittest.TestCase):
 
         # Exécution réelle sur ClickEngineWorker (pas sur MainThread !)
         with patch("src.core.click_engine.bring_window_to_top", side_effect=fake_bring), patch(
+            "src.core.click_engine.get_foreground_window", side_effect=lambda: brought[-1]
+        ), patch(
             "src.core.click_engine.send_hardware_click", side_effect=fake_click
         ), patch("src.core.click_engine.release_all_modifiers"), patch(
             "src.core.click_engine.get_cursor_position", return_value=(50, 60)
@@ -459,7 +462,133 @@ class TestInputManagerAndWorkerEngine(unittest.TestCase):
         self.assertEqual(len(clicks), 4)
 
 
+class TestV3Regressions(unittest.TestCase):
+    RECT = {"x": 0, "y": 0, "width": 1920, "height": 1080}
+
+    def setUp(self):
+        self.wm = WindowManager()
+        self.wm.accounts = [_FakeAccount(i, self.RECT, f"Hero{i} - Cra") for i in (1, 2, 3)]
+        self.engine = ClickEngine(self.wm, switch_settle_ms=0.0, click_hold_ms=4.0, stagger_ms=0.0)
+
+    def tearDown(self):
+        self.engine.shutdown()
+
+    def test_sequence_key_released_before_mouse_button_does_not_deadlock(self):
+        inp = InputManager(self.wm, self.engine)
+        inp._seq_pending_down = True
+        inp._seq_source_hwnd = 1
+        inp._seq_clicks = [(0.5, 0.5, 0.0)]
+        results = []
+
+        def flush():
+            for _ in range(4):
+                results.append(inp._flush_sequence_if_released())
+
+        with patch("src.input.hook_manager.is_key_pressed", return_value=False):
+            t = threading.Thread(target=flush, daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive(), "Interblocage sur _state_lock")
+        self.assertEqual(results, [None, None, None, (1, ((0.5, 0.5, 0.0),))])
+
+    def _run_with_focus(self, action, refused):
+        """Simule Windows : les HWND de `refused` ne passent jamais au premier plan."""
+        fg = [1]
+        clicked = []
+
+        def bring(hwnd):
+            if hwnd not in refused:
+                fg[0] = hwnd
+            return True
+
+        with patch("src.core.click_engine.bring_window_to_top", side_effect=bring), patch(
+            "src.core.click_engine.get_foreground_window", side_effect=lambda: fg[0]
+        ), patch(
+            "src.core.click_engine.send_hardware_click", side_effect=lambda *a, **k: clicked.append(fg[0]) or True
+        ), patch("src.core.click_engine.release_all_modifiers"), patch(
+            "src.core.click_engine.set_cursor_position"
+        ):
+            result = action()
+        return clicked, result
+
+    def test_click_is_skipped_and_reported_when_window_cannot_be_focused(self):
+        skipped = []
+        self.engine.on_targets_skipped = skipped.append
+
+        clicked, _ = self._run_with_focus(lambda: self.engine.replicate_click(1, 900, 500, "map_change"), {2})
+        self.assertEqual(clicked, [3], "Seul le compte activé doit recevoir le clic")
+        self.assertEqual(skipped, [("Hero2",)])
+
+        steps = ((0.5, 0.5, 0.0), (0.4, 0.4, 0.0))
+        clicked, _ = self._run_with_focus(lambda: self.engine.replicate_sequence(1, steps), {2})
+        self.assertEqual(clicked, [3, 3])
+        self.assertEqual(skipped, [("Hero2",), ("Hero2",)])
+
+    def test_test_click_fails_without_clicking_when_not_focused(self):
+        clicked, ok = self._run_with_focus(lambda: self.engine._execute_test_click(self.wm.accounts[1]), {2})
+        self.assertEqual((clicked, ok), ([], False))
+        clicked, ok = self._run_with_focus(lambda: self.engine._execute_test_click(self.wm.accounts[1]), set())
+        self.assertEqual((clicked, ok), ([2], True))
+
+    def test_combo_click_during_replication_is_reported(self):
+        ignored = []
+        inp = InputManager(self.wm, self.engine, on_click_ignored_callback=lambda: ignored.append(True))
+        self.engine.is_replicating = True
+        with patch("src.input.hook_manager.is_key_pressed", return_value=False):
+            inp.handle_left_button(10, 10, True)
+            self.assertEqual(ignored, [], "Un clic normal ne doit rien signaler")
+        with patch("src.input.hook_manager.is_key_pressed", side_effect=lambda vk: vk == VK_CONTROL):
+            inp.handle_left_button(10, 10, True)
+            inp.handle_left_button(10, 10, False)
+        self.engine.is_replicating = False
+        self.assertEqual(ignored, [True])
+
+    def test_account_order_and_state_survive_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            absent = {"name": "Absent", "active": False}
+            self.wm.set_preferences([absent])
+            self.wm.move_account(2, 0)
+            self.wm.toggle_account_active(1)
+            ConfigManager(filepath=path).set("accounts", self.wm.export_preferences())
+
+            wm = WindowManager()
+            wm.set_preferences(ConfigManager(filepath=path).get("accounts"))
+            accs = [_FakeAccount(10 + i, self.RECT, f"Hero{i} - Cra") for i in (1, 2, 3)]
+            accs.append(_FakeAccount(99, self.RECT, "Dofus"))
+            ordered = wm._apply_preferences(accs, {a.hwnd for a in accs})
+            self.assertEqual(
+                [(a.character_name, a.is_active) for a in ordered],
+                [("Hero3", True), ("Hero1", False), ("Hero2", True), ("Dofus", True)],
+            )
+            wm.accounts = ordered
+            self.assertEqual(wm.export_preferences()[0], absent, "Un personnage absent garde sa place")
+            self.assertEqual(len(wm.export_preferences()), 4)
+
+    def test_corrupted_account_preferences_are_sanitized(self):
+        cfg = sanitize_config({"accounts": [1, {"name": 3}, {"name": "A", "active": False}, {"name": "A"}]})
+        self.assertEqual(cfg["accounts"], [{"name": "A", "active": False}])
+        self.assertEqual(sanitize_config({"accounts": "x", "sequence_max_pause_ms": 1e9})["accounts"], [])
+
+
 class TestNativeTkinterGui(unittest.TestCase):
+    def test_ui_bridge_survives_slow_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wm = WindowManager()
+            with patch.object(wm, "scan_windows", side_effect=lambda: time.sleep(1.5) or []):
+                app = FusdoApp(wm, ClickEngine(wm), ConfigManager(filepath=Path(tmp) / "c.json"))
+            app.withdraw()
+            state = {}
+
+            def check():
+                state["alive"] = app._ui_bridge_thread.is_alive()
+                state["drained"] = app._ui_queue.empty()
+                app._on_close()
+
+            app.after(500, check)
+            app.mainloop()
+            self.assertEqual(state, {"alive": True, "drained": True})
+
     def test_gui_zero_tcl_command_leak_and_fast_differential_render(self):
         with tempfile.TemporaryDirectory() as tmp:
             wm = WindowManager()

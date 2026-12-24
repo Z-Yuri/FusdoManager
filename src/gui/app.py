@@ -11,12 +11,13 @@ Garanties performance & architecture :
 
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.click_engine import ClickEngine
-from ..core.win32_api import GA_ROOT, apply_dark_titlebar, user32
+from ..core.win32_api import GA_ROOT, apply_dark_titlebar, needs_admin_for_window, user32
 from ..core.window_manager import DofusAccount, WindowManager
 from ..input.hook_manager import InputManager
 from ..utils.config import VALID_COMBO_KEYS, VALID_TOGGLE_KEYS, ConfigManager
@@ -53,6 +54,7 @@ class FusdoApp(tk.Tk):
     """Fenêtre principale native légère de Fusdo Manager."""
 
     MAX_ACCOUNTS = 8
+    TOAST_DURATION_MS = 4000
 
     def __init__(self, wm: WindowManager, engine: ClickEngine, config_mgr: ConfigManager):
         super().__init__()
@@ -69,6 +71,8 @@ class FusdoApp(tk.Tk):
         self._seq_ui_state: str = "idle"
         self._hotkey_ok: bool = True
         self._toast_message: Optional[Tuple[str, str]] = None
+        self._toast_after_id: Optional[str] = None
+        self._needs_admin: bool = False
 
         self._account_cards: List[Dict[str, Any]] = []
 
@@ -77,13 +81,14 @@ class FusdoApp(tk.Tk):
         self._ui_wake_event = threading.Event()
         self.bind("<<FusdoUiEvent>>", self._drain_ui_events)
 
-        self.title("Fusdo Manager — Auto-Follow Multi-Comptes Dofus Unity")
+        self.title("Fusdo Manager v3 — Auto-Follow Multi-Comptes Dofus Unity")
         self.configure(bg=CLR_BG_ROOT)
         self._apply_dpi_and_geometry()
         self._configure_styles()
 
         self.engine.on_sequence_done = lambda: self._post_ui_event(("sequence_done",))
         self.engine.on_test_click_done = lambda name, ok: self._post_ui_event(("test_click_done", name, ok))
+        self.engine.on_targets_skipped = lambda names: self._post_ui_event(("targets_skipped", names))
 
         self.input_mgr = InputManager(
             window_manager=self.wm,
@@ -91,6 +96,7 @@ class FusdoApp(tk.Tk):
             on_toggle_callback=lambda enabled: self._post_ui_event(("toggle", enabled)),
             on_sequence_callback=lambda count, st: self._post_ui_event(("sequence", count, st)),
             on_hotkey_status_callback=lambda key, ok: self._post_ui_event(("hotkey_status", key, ok)),
+            on_click_ignored_callback=lambda: self._post_ui_event(("click_ignored",)),
         )
 
         self._apply_initial_config()
@@ -124,7 +130,7 @@ class FusdoApp(tk.Tk):
         scr_w = max(1024, self.winfo_screenwidth())
         scr_h = max(768, self.winfo_screenheight())
         win_w = min(int(round(920 * scale)), scr_w - 60)
-        win_h = min(int(round(720 * scale)), scr_h - 80)
+        win_h = min(int(round(770 * scale)), scr_h - 80)
         min_w = min(int(round(840 * scale)), win_w)
         min_h = min(int(round(620 * scale)), win_h)
 
@@ -206,8 +212,29 @@ class FusdoApp(tk.Tk):
                 break
             try:
                 self.event_generate("<<FusdoUiEvent>>", when="tail")
+            except RuntimeError:
+                # mainloop() pas encore démarrée (démarrage lent) : on réessaie sans perdre l'événement
+                self._ui_wake_event.set()
+                time.sleep(0.1)
             except tk.TclError:
                 break
+
+    def _show_toast(self, text: str, color: str) -> None:
+        """Affiche un message temporaire dans la bannière (un seul timer, jamais périodique)."""
+        self._clear_toast()
+        self._toast_message = (text, color)
+        self._toast_after_id = self.after(self.TOAST_DURATION_MS, self._on_toast_expired)
+
+    def _clear_toast(self) -> None:
+        self._toast_message = None
+        if self._toast_after_id is not None:
+            self.after_cancel(self._toast_after_id)
+            self._toast_after_id = None
+
+    def _on_toast_expired(self) -> None:
+        self._toast_after_id = None
+        self._toast_message = None
+        self._update_status_banner()
 
     def _drain_ui_events(self, _event=None) -> None:
         if self._is_closing:
@@ -225,12 +252,12 @@ class FusdoApp(tk.Tk):
                 if not is_enabled:
                     self._seq_ui_count = 0
                     self._seq_ui_state = "idle"
-                self._toast_message = None
+                self._clear_toast()
                 needs_banner = True
             elif kind == "sequence":
                 self._seq_ui_count = item[1]
                 self._seq_ui_state = item[2]
-                self._toast_message = None
+                self._clear_toast()
                 needs_banner = True
             elif kind == "sequence_done":
                 self._seq_ui_count = 0
@@ -243,15 +270,18 @@ class FusdoApp(tk.Tk):
             elif kind == "test_click_done":
                 char_name, ok = item[1], item[2]
                 if ok:
-                    self._toast_message = (
-                        f"Clic de test envoyé avec succès à [{char_name}].",
-                        CLR_GREEN,
-                    )
+                    self._show_toast(f"Clic de test envoyé avec succès à [{char_name}].", CLR_GREEN)
                 else:
-                    self._toast_message = (
-                        f"Échec du clic de test sur [{char_name}] (vérifiez les droits Administrateur).",
+                    self._show_toast(
+                        f"Échec du clic de test sur [{char_name}] (fenêtre non activée ou droits insuffisants).",
                         CLR_RED,
                     )
+                needs_banner = True
+            elif kind == "targets_skipped":
+                self._show_toast(f"Clic non envoyé à : {', '.join(item[1])} (fenêtre impossible à activer)", CLR_RED)
+                needs_banner = True
+            elif kind == "click_ignored":
+                self._show_toast("Clic ignoré : la réplication précédente n'est pas terminée.", CLR_YELLOW)
                 needs_banner = True
 
         if needs_banner:
@@ -269,6 +299,8 @@ class FusdoApp(tk.Tk):
         self.engine.switch_settle_ms = float(max(50, min(1000, int(cfg.get("switch_settle_ms", 50)))))
         self.engine.click_hold_ms = float(max(2, min(100, int(cfg.get("click_hold_ms", 8)))))
         self.engine.stagger_ms = float(max(0, min(100, int(cfg.get("stagger_ms", 2)))))
+        self.input_mgr.sequence_max_pause_s = cfg["sequence_max_pause_ms"] / 1000.0
+        self.wm.set_preferences(cfg["accounts"])
 
     def _make_button(
         self,
@@ -306,7 +338,13 @@ class FusdoApp(tk.Tk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
-        # === 1. EN-TÊTE ===
+        self._build_header()
+        self._build_status_banner()
+        self._build_accounts_panel()
+        self._build_settings_panel()
+        self._update_status_banner()
+
+    def _build_header(self) -> None:
         header = tk.Frame(self, bg=CLR_BG_PANEL, padx=16, pady=12)
         header.grid(row=0, column=0, padx=16, pady=(14, 6), sticky="ew")
         header.grid_columnconfigure(0, weight=1)
@@ -317,7 +355,7 @@ class FusdoApp(tk.Tk):
 
         tk.Label(
             top_row,
-            text="FUSDO MANAGER",
+            text="FUSDO MANAGER v3",
             font=self._font_title,
             bg=CLR_BG_PANEL,
             fg=CLR_TEXT_MAIN,
@@ -342,7 +380,7 @@ class FusdoApp(tk.Tk):
             anchor="w",
         ).grid(row=1, column=0, pady=(6, 0), sticky="ew")
 
-        # === 2. BANNIÈRE D'ÉTAT ===
+    def _build_status_banner(self) -> None:
         self.status_banner = tk.Frame(self, bg=CLR_BANNER_ACTIVE, padx=14, pady=10)
         self.status_banner.grid(row=1, column=0, padx=16, pady=6, sticky="ew")
         self.status_banner.grid_columnconfigure(0, weight=1)
@@ -366,7 +404,7 @@ class FusdoApp(tk.Tk):
         )
         self.btn_toggle_script.grid(row=0, column=1, padx=(12, 0), sticky="e")
 
-        # === 3. LISTE DES 8 COMPTES ===
+    def _build_accounts_panel(self) -> None:
         accounts_panel = tk.Frame(self, bg=CLR_BG_PANEL, padx=14, pady=10)
         accounts_panel.grid(row=2, column=0, padx=16, pady=6, sticky="nsew")
         accounts_panel.grid_columnconfigure(0, weight=1)
@@ -413,216 +451,135 @@ class FusdoApp(tk.Tk):
 
         # Pool fixe de 8 lignes pré-allouées
         for idx in range(self.MAX_ACCOUNTS):
-            card = tk.Frame(self.cards_container, bg=CLR_BG_CARD, padx=10, pady=6)
-            card.grid_columnconfigure(1, weight=1)
+            self._account_cards.append(self._build_account_card(idx))
 
-            role_lbl = tk.Label(
-                card,
-                text="",
-                font=self._font_badge,
-                bg=CLR_BG_BTN,
-                fg=CLR_BLUE,
-                width=5,
-                pady=4,
-            )
-            role_lbl.grid(row=0, column=0, padx=(0, 10))
+    def _build_account_card(self, idx: int) -> Dict[str, Any]:
+        card = tk.Frame(self.cards_container, bg=CLR_BG_CARD, padx=10, pady=4)
+        card.grid_columnconfigure(1, weight=1)
 
-            info_box = tk.Frame(card, bg=CLR_BG_CARD)
-            info_box.grid(row=0, column=1, sticky="ew")
+        role_lbl = tk.Label(
+            card,
+            text="",
+            font=self._font_badge,
+            bg=CLR_BG_BTN,
+            fg=CLR_BLUE,
+            width=5,
+            pady=4,
+        )
+        role_lbl.grid(row=0, column=0, padx=(0, 10))
 
-            char_lbl = tk.Label(
-                info_box,
-                text="",
-                font=self._font_char,
-                bg=CLR_BG_CARD,
-                fg=CLR_TEXT_MAIN,
-                anchor="w",
-            )
-            char_lbl.pack(fill="x")
+        info_box = tk.Frame(card, bg=CLR_BG_CARD)
+        info_box.grid(row=0, column=1, sticky="ew")
 
-            dim_lbl = tk.Label(
-                info_box,
-                text="",
-                font=self._font_dim,
-                bg=CLR_BG_CARD,
-                fg=CLR_TEXT_SUB,
-                anchor="w",
-            )
-            dim_lbl.pack(fill="x")
+        char_lbl = tk.Label(
+            info_box,
+            text="",
+            font=self._font_char,
+            bg=CLR_BG_CARD,
+            fg=CLR_TEXT_MAIN,
+            anchor="w",
+        )
+        char_lbl.pack(fill="x")
 
-            btn_test = self._make_button(
-                card,
-                text="Test Clic",
-                command=lambda i=idx: self._test_click_on_index(i),
-                padx=10,
-                pady=3,
-            )
-            btn_test.grid(row=0, column=2, padx=4)
+        dim_lbl = tk.Label(
+            info_box,
+            text="",
+            font=self._font_dim,
+            bg=CLR_BG_CARD,
+            fg=CLR_TEXT_SUB,
+            anchor="w",
+        )
+        dim_lbl.pack(fill="x")
 
-            btn_up = self._make_button(
-                card,
-                text="▲",
-                command=lambda i=idx: self._move_account_up(i),
-                width=2,
-                padx=4,
-                pady=3,
-            )
-            btn_up.grid(row=0, column=3, padx=2)
+        btn_test = self._make_button(
+            card,
+            text="Test Clic",
+            command=lambda: self._test_click_on_index(idx),
+            padx=10,
+            pady=3,
+        )
+        btn_test.grid(row=0, column=2, padx=4)
 
-            btn_down = self._make_button(
-                card,
-                text="▼",
-                command=lambda i=idx: self._move_account_down(i),
-                width=2,
-                padx=4,
-                pady=3,
-            )
-            btn_down.grid(row=0, column=4, padx=2)
+        btn_up = self._make_button(
+            card,
+            text="▲",
+            command=lambda: self._move_account_up(idx),
+            width=2,
+            padx=4,
+            pady=3,
+        )
+        btn_up.grid(row=0, column=3, padx=2)
 
-            active_var = tk.BooleanVar(value=True)
-            chk_active = tk.Checkbutton(
-                card,
-                text="Actif",
-                variable=active_var,
-                command=lambda i=idx: self._toggle_account_active(i),
-                bg=CLR_BG_CARD,
-                fg=CLR_TEXT_MAIN,
-                activebackground=CLR_BG_CARD,
-                activeforeground=CLR_TEXT_MAIN,
-                selectcolor=CLR_BG_BTN,
-                font=self._font_sub,
-                cursor="hand2",
-                highlightthickness=0,
-            )
-            chk_active.grid(row=0, column=5, padx=(8, 0))
+        btn_down = self._make_button(
+            card,
+            text="▼",
+            command=lambda: self._move_account_down(idx),
+            width=2,
+            padx=4,
+            pady=3,
+        )
+        btn_down.grid(row=0, column=4, padx=2)
 
-            self._account_cards.append(
-                {
-                    "card": card,
-                    "info_box": info_box,
-                    "role_lbl": role_lbl,
-                    "char_lbl": char_lbl,
-                    "dim_lbl": dim_lbl,
-                    "chk_active": chk_active,
-                    "active_var": active_var,
-                    "visible": False,
-                    "last_sig": None,
-                }
-            )
+        active_var = tk.BooleanVar(value=True)
+        chk_active = tk.Checkbutton(
+            card,
+            text="Actif",
+            variable=active_var,
+            command=lambda: self._toggle_account_active(idx),
+            bg=CLR_BG_CARD,
+            fg=CLR_TEXT_MAIN,
+            activebackground=CLR_BG_CARD,
+            activeforeground=CLR_TEXT_MAIN,
+            selectcolor=CLR_BG_BTN,
+            font=self._font_sub,
+            cursor="hand2",
+            highlightthickness=0,
+        )
+        chk_active.grid(row=0, column=5, padx=(8, 0))
 
-        # === 4. PANNEAU DE CONFIGURATION ===
+        return {
+            "card": card,
+            "info_box": info_box,
+            "role_lbl": role_lbl,
+            "char_lbl": char_lbl,
+            "dim_lbl": dim_lbl,
+            "chk_active": chk_active,
+            "active_var": active_var,
+            "visible": False,
+            "last_sig": None,
+        }
+
+    def _build_settings_panel(self) -> None:
         settings = tk.Frame(self, bg=CLR_BG_PANEL, padx=14, pady=10)
         settings.grid(row=3, column=0, padx=16, pady=(6, 14), sticky="ew")
-        for col in range(6):
+        for col in range(7):
             settings.grid_columnconfigure(col, weight=1)
 
-        # 4.1 Touche Déplacement
-        tk.Label(settings, text="Déplacement :", font=self._font_label, bg=CLR_BG_PANEL, fg=CLR_TEXT_MAIN).grid(
-            row=0, column=0, padx=6, pady=(0, 3), sticky="w"
+        self.var_move_key, self.combo_move_key = self._add_key_selector(
+            settings, 0, "Déplacement :", self.input_mgr.move_key_name, VALID_COMBO_KEYS, self._on_move_key_selected
         )
-        self.var_move_key = tk.StringVar(value=self.input_mgr.move_key_name)
-        self.combo_move_key = ttk.Combobox(
-            settings,
-            textvariable=self.var_move_key,
-            values=VALID_COMBO_KEYS,
-            state="readonly",
-            style="Dark.TCombobox",
-            width=10,
+        self.var_map_key, self.combo_map_key = self._add_key_selector(
+            settings, 1, "Map (exact) :", self.input_mgr.map_key_name, VALID_COMBO_KEYS, self._on_map_key_selected
         )
-        self.combo_move_key.grid(row=1, column=0, padx=6, pady=(0, 6), sticky="ew")
-        self.combo_move_key.bind("<<ComboboxSelected>>", self._on_move_key_selected)
+        self.var_seq_key, self.combo_seq_key = self._add_key_selector(
+            settings, 2, "Série de clics :", self.input_mgr.seq_key_name, VALID_COMBO_KEYS, self._on_seq_key_selected
+        )
+        self.var_toggle_key, self.combo_toggle_key = self._add_key_selector(
+            settings, 3, "Pause On/Off :", self.input_mgr.toggle_key_name, VALID_TOGGLE_KEYS, self._on_toggle_key_selected
+        )
 
-        # 4.2 Touche Map
-        tk.Label(settings, text="Map (exact) :", font=self._font_label, bg=CLR_BG_PANEL, fg=CLR_TEXT_MAIN).grid(
-            row=0, column=1, padx=6, pady=(0, 3), sticky="w"
-        )
-        self.var_map_key = tk.StringVar(value=self.input_mgr.map_key_name)
-        self.combo_map_key = ttk.Combobox(
-            settings,
-            textvariable=self.var_map_key,
-            values=VALID_COMBO_KEYS,
-            state="readonly",
-            style="Dark.TCombobox",
-            width=10,
-        )
-        self.combo_map_key.grid(row=1, column=1, padx=6, pady=(0, 6), sticky="ew")
-        self.combo_map_key.bind("<<ComboboxSelected>>", self._on_map_key_selected)
-
-        # 4.3 Touche Série
-        tk.Label(settings, text="Série de clics :", font=self._font_label, bg=CLR_BG_PANEL, fg=CLR_TEXT_MAIN).grid(
-            row=0, column=2, padx=6, pady=(0, 3), sticky="w"
-        )
-        self.var_seq_key = tk.StringVar(value=self.input_mgr.seq_key_name)
-        self.combo_seq_key = ttk.Combobox(
-            settings,
-            textvariable=self.var_seq_key,
-            values=VALID_COMBO_KEYS,
-            state="readonly",
-            style="Dark.TCombobox",
-            width=10,
-        )
-        self.combo_seq_key.grid(row=1, column=2, padx=6, pady=(0, 6), sticky="ew")
-        self.combo_seq_key.bind("<<ComboboxSelected>>", self._on_seq_key_selected)
-
-        # 4.4 Touche On/Off (F1..F12)
-        tk.Label(settings, text="Pause On/Off :", font=self._font_label, bg=CLR_BG_PANEL, fg=CLR_TEXT_MAIN).grid(
-            row=0, column=3, padx=6, pady=(0, 3), sticky="w"
-        )
-        self.var_toggle_key = tk.StringVar(value=self.input_mgr.toggle_key_name)
-        self.combo_toggle_key = ttk.Combobox(
-            settings,
-            textvariable=self.var_toggle_key,
-            values=VALID_TOGGLE_KEYS,
-            state="readonly",
-            style="Dark.TCombobox",
-            width=8,
-        )
-        self.combo_toggle_key.grid(row=1, column=3, padx=6, pady=(0, 6), sticky="ew")
-        self.combo_toggle_key.bind("<<ComboboxSelected>>", self._on_toggle_key_selected)
-
-        # 4.5 Rayon de dispersion
         radius = self.engine.spread_radius
-        self.lbl_spread = tk.Label(
-            settings,
-            text=f"Dispersion : {radius} case(s)",
-            font=self._font_label,
-            bg=CLR_BG_PANEL,
-            fg=CLR_TEXT_MAIN,
+        self.lbl_spread, self.slider_spread = self._add_slider(
+            settings, 4, f"Dispersion : {radius} case(s)", 1, 3, radius, self._on_spread_changed
         )
-        self.lbl_spread.grid(row=0, column=4, padx=6, pady=(0, 3), sticky="w")
-
-        self.slider_spread = ttk.Scale(
-            settings,
-            from_=1,
-            to=3,
-            orient="horizontal",
-            style="Dark.Horizontal.TScale",
-            command=self._on_spread_changed,
-        )
-        self.slider_spread.set(radius)
-        self.slider_spread.grid(row=1, column=4, padx=6, pady=(0, 6), sticky="ew")
-
-        # 4.6 Délai de bascule
         settle_ms = int(round(self.engine.switch_settle_ms))
-        self.lbl_settle = tk.Label(
-            settings,
-            text=f"Délai bascule : {settle_ms} ms",
-            font=self._font_label,
-            bg=CLR_BG_PANEL,
-            fg=CLR_TEXT_MAIN,
+        self.lbl_settle, self.slider_settle = self._add_slider(
+            settings, 5, f"Bascule : {settle_ms} ms", 50, 1000, settle_ms, self._on_settle_changed
         )
-        self.lbl_settle.grid(row=0, column=5, padx=6, pady=(0, 3), sticky="w")
-
-        self.slider_settle = ttk.Scale(
-            settings,
-            from_=50,
-            to=1000,
-            orient="horizontal",
-            style="Dark.Horizontal.TScale",
-            command=self._on_settle_changed,
+        pause_ms = int(round(self.input_mgr.sequence_max_pause_s * 1000))
+        self.lbl_seq_pause, self.slider_seq_pause = self._add_slider(
+            settings, 6, self._format_seq_pause(pause_ms), 500, 5000, pause_ms, self._on_seq_pause_changed
         )
-        self.slider_settle.set(settle_ms)
-        self.slider_settle.grid(row=1, column=5, padx=6, pady=(0, 6), sticky="ew")
 
         tk.Label(
             settings,
@@ -631,9 +588,34 @@ class FusdoApp(tk.Tk):
             bg=CLR_BG_PANEL,
             fg=CLR_BLUE,
             anchor="w",
-        ).grid(row=2, column=0, columnspan=6, padx=6, pady=(4, 0), sticky="ew")
+        ).grid(row=2, column=0, columnspan=7, padx=6, pady=(4, 0), sticky="ew")
 
-        self._update_status_banner()
+    def _add_key_selector(
+        self, parent: tk.Widget, column: int, label: str, value: str, choices: Tuple[str, ...], on_selected
+    ) -> Tuple[tk.StringVar, ttk.Combobox]:
+        tk.Label(parent, text=label, font=self._font_label, bg=CLR_BG_PANEL, fg=CLR_TEXT_MAIN).grid(
+            row=0, column=column, padx=6, pady=(0, 3), sticky="w"
+        )
+        var = tk.StringVar(value=value)
+        combo = ttk.Combobox(
+            parent, textvariable=var, values=choices, state="readonly", style="Dark.TCombobox", width=8
+        )
+        combo.grid(row=1, column=column, padx=6, pady=(0, 6), sticky="ew")
+        combo.bind("<<ComboboxSelected>>", on_selected)
+        return var, combo
+
+    def _add_slider(
+        self, parent: tk.Widget, column: int, label: str, low: int, high: int, value: int, on_changed
+    ) -> Tuple[tk.Label, ttk.Scale]:
+        lbl = tk.Label(parent, text=label, font=self._font_label, bg=CLR_BG_PANEL, fg=CLR_TEXT_MAIN)
+        lbl.grid(row=0, column=column, padx=6, pady=(0, 3), sticky="w")
+        # `value` est fixé avant `command` : aucun rappel parasite pendant la construction
+        slider = ttk.Scale(
+            parent, from_=low, to=high, value=value, orient="horizontal", style="Dark.Horizontal.TScale"
+        )
+        slider.configure(command=on_changed)
+        slider.grid(row=1, column=column, padx=6, pady=(0, 6), sticky="ew")
+        return lbl, slider
 
     # --- Rendu différentiel rapide ---
     def _update_status_banner(self) -> None:
@@ -658,6 +640,13 @@ class FusdoApp(tk.Tk):
             bg = CLR_BANNER_ACTIVE
             fg = msg_color
             txt = msg_text
+            btn_txt = f"Désactiver [{t_k}]"
+            btn_bg = CLR_BG_BTN
+            btn_fg = CLR_TEXT_MAIN
+        elif self._needs_admin:
+            bg = CLR_BANNER_PAUSED
+            fg = CLR_YELLOW
+            txt = "Dofus tourne en administrateur : relancez Fusdo Manager par clic droit > Exécuter en tant qu'administrateur"
             btn_txt = f"Désactiver [{t_k}]"
             btn_bg = CLR_BG_BTN
             btn_fg = CLR_TEXT_MAIN
@@ -692,8 +681,17 @@ class FusdoApp(tk.Tk):
 
     def refresh_windows(self) -> None:
         """Scanne les fenêtres Dofus Unity puis rafraîchit uniquement les cartes modifiées."""
-        self.wm.scan_windows()
+        accounts = self.wm.scan_windows()
+        self._needs_admin = any(needs_admin_for_window(acc.hwnd) for acc in accounts)
+        self._save_account_preferences()
         self._render_account_cards()
+        self._update_status_banner()
+
+    def _save_account_preferences(self) -> None:
+        """Mémorise l'ordre et l'état actif des personnages (écrit sur disque seulement si modifié)."""
+        preferences = self.wm.export_preferences()
+        if preferences != self.config_mgr.get("accounts"):
+            self.config_mgr.set("accounts", preferences)
 
     def _render_account_cards(self) -> None:
         accounts = self.wm.accounts
@@ -741,7 +739,7 @@ class FusdoApp(tk.Tk):
                     slot["active_var"].set(acc.is_active)
 
                 if not slot["visible"]:
-                    slot["card"].pack(fill="x", pady=3)
+                    slot["card"].pack(fill="x", pady=2)
                     slot["visible"] = True
             else:
                 if slot["visible"]:
@@ -763,7 +761,7 @@ class FusdoApp(tk.Tk):
         )
         self._seq_ui_count = 0
         self._seq_ui_state = "idle"
-        self._toast_message = None
+        self._clear_toast()
         self._update_status_banner()
 
     def _on_move_key_selected(self, _event=None) -> None:
@@ -779,14 +777,14 @@ class FusdoApp(tk.Tk):
         new_toggle = self.input_mgr.set_toggle_key_by_name(self.var_toggle_key.get())
         self.var_toggle_key.set(new_toggle)
         self.config_mgr.set("toggle_key", new_toggle)
-        self._toast_message = None
+        self._clear_toast()
         self._update_status_banner()
 
     def _on_toggle_script_clicked(self) -> None:
         self.input_mgr.toggle_script()
         self._seq_ui_count = 0
         self._seq_ui_state = "idle"
-        self._toast_message = None
+        self._clear_toast()
         self._update_status_banner()
 
     def _test_click_on_index(self, index: int) -> None:
@@ -794,23 +792,26 @@ class FusdoApp(tk.Tk):
         if 0 <= index < len(accounts):
             account = accounts[index]
             if self.engine.enqueue_test_click(account, 0.5, 0.5):
-                self._toast_message = (f"Envoi du clic de test vers [{account.character_name}]...", CLR_CYAN)
+                self._show_toast(f"Envoi du clic de test vers [{account.character_name}]...", CLR_CYAN)
                 self._update_status_banner()
 
     def _move_account_up(self, index: int) -> None:
         if self.wm.move_account(index, index - 1):
+            self._save_account_preferences()
             for slot in self._account_cards:
                 slot["last_sig"] = None
             self._render_account_cards()
 
     def _move_account_down(self, index: int) -> None:
         if self.wm.move_account(index, index + 1):
+            self._save_account_preferences()
             for slot in self._account_cards:
                 slot["last_sig"] = None
             self._render_account_cards()
 
     def _toggle_account_active(self, index: int) -> None:
         if self.wm.toggle_account_active(index) is not None:
+            self._save_account_preferences()
             self._render_account_cards()
 
     def _queue_debounced_config_save(self, key: str, value: Any) -> None:
@@ -840,8 +841,19 @@ class FusdoApp(tk.Tk):
         settle_ms = max(50, min(1000, int(round(float(raw_value)))))
         if settle_ms != int(round(self.engine.switch_settle_ms)):
             self.engine.switch_settle_ms = float(settle_ms)
-            self.lbl_settle.configure(text=f"Délai bascule : {settle_ms} ms")
+            self.lbl_settle.configure(text=f"Bascule : {settle_ms} ms")
             self._queue_debounced_config_save("switch_settle_ms", settle_ms)
+
+    @staticmethod
+    def _format_seq_pause(pause_ms: int) -> str:
+        return f"Pause série : {pause_ms / 1000:.1f} s max".replace(".", ",")
+
+    def _on_seq_pause_changed(self, raw_value: str) -> None:
+        pause_ms = max(500, min(5000, int(round(float(raw_value) / 100.0)) * 100))
+        if pause_ms != int(round(self.input_mgr.sequence_max_pause_s * 1000)):
+            self.input_mgr.sequence_max_pause_s = pause_ms / 1000.0
+            self.lbl_seq_pause.configure(text=self._format_seq_pause(pause_ms))
+            self._queue_debounced_config_save("sequence_max_pause_ms", pause_ms)
 
     def _on_close(self) -> None:
         if self._is_closing:
@@ -859,6 +871,7 @@ class FusdoApp(tk.Tk):
 
         self.engine.on_sequence_done = None
         self.engine.on_test_click_done = None
+        self.engine.on_targets_skipped = None
         self.input_mgr.stop()
         self.engine.shutdown()
 

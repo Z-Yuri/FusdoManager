@@ -17,7 +17,9 @@ Utilitaire natif ultra-léger de synchronisation multi-comptes (jusqu'à **8 fen
 
 1. **Déplacement dispersé** (`Ctrl + Clic` par défaut) : répartit les suiveurs sur des cellules isométriques adjacentes distinctes sans jamais cliquer sur la case du personnage source, sans empilement sur les bords et sans déborder dans le HUD (barre de sorts / chat).
 2. **Changement de carte / Interaction exacte** (`Alt + Clic` par défaut) : projette proportionnellement le clic au même point relatif exact (avec micro-randomisation bornée), quelle que soit la résolution de chaque écran (FHD, QHD, 4K, 21:9).
-3. **Série de clics** (`Tab + Clics` par défaut) : maintenez la touche, enchaînez plusieurs clics sur la fenêtre source, puis relâchez la touche pour rejouer toute la séquence en round-robin sur les suiveurs.
+3. **Série de clics** (`Tab + Clics` par défaut) : maintenez la touche, enchaînez plusieurs clics sur la fenêtre source, puis relâchez la touche pour rejouer toute la séquence en round-robin sur les suiveurs. Vos pauses entre clics sont conservées, jusqu'au plafond « Pause série » (0,5 à 5 s).
+
+Si la fenêtre d'un personnage ne peut pas être activée, son clic n'est **pas** envoyé et la bannière l'indique. Un clic fait pendant une réplication en cours est ignoré et signalé.
 
 ---
 
@@ -35,13 +37,22 @@ py build_exe.py
 ```
 Lancez ensuite :
 ```text
-dist\FusdoManager\FusdoManager.exe
+dist\FusdoManager_v3\FusdoManager_v3.exe
+```
+Le dossier `FusdoManager_v3` doit rester entier : l'exécutable a besoin de `_internal`.
+
+L'application ne demande plus les droits administrateur. Si Dofus est lui-même lancé en administrateur, la bannière vous invite à relancer Fusdo Manager de la même façon.
+
+### Tests
+```powershell
+py tests/test_app.py
 ```
 
 ---
 
 ## Configuration & Journaux
 
+- **Personnages mémorisés** : l'ordre et la case « Actif » sont retrouvés au prochain lancement, par nom de personnage.
 - **Configuration persistante atomique** : `%APPDATA%\FusdoManager\config.json` (importe automatiquement un éventuel ancien `config_v2.json` au premier lancement).
 - **Journaux rotatifs** : `%APPDATA%\FusdoManager\fusdo_manager.log` (limité à `512 Ko × 2`).
 - **Anti-conflit automatique** : changer une touche combo dans l'interface permute automatiquement toute touche déjà utilisée par un autre mode afin d'éviter tout conflit silencieux. La touche globale Pause (`F1` à `F12`) est ré-enregistrée à chaud auprès de Windows.

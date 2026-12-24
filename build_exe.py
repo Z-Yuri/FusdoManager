@@ -4,7 +4,7 @@ Script de compilation automatisé pour Fusdo Manager (mode dossier --onedir).
 Avantages par rapport à l'ancien mode --onefile :
 - Démarrage instantané sans décompression dans %TEMP%\\_MEIxxxxxx à chaque ouverture
 - Réduction massive de la surcharge d'analyse heuristique en temps réel de Windows Defender
-- Vérification stricte qu'aucune ancienne instance de FusdoManager.exe n'est verrouillée avant le build
+- Vérification stricte qu'aucune ancienne instance de FusdoManager_v3.exe n'est verrouillée avant le build
 """
 
 import os
@@ -24,7 +24,7 @@ def _ensure_not_locked(file_path: Path) -> None:
     except PermissionError:
         print("==================================================", file=sys.stderr)
         print(f" ERREUR : Le fichier '{file_path}' est verrouillé !", file=sys.stderr)
-        print(" Fermez d'abord FusdoManager.exe avant de recompiler.", file=sys.stderr)
+        print(" Fermez d'abord FusdoManager_v3.exe avant de recompiler.", file=sys.stderr)
         print("==================================================", file=sys.stderr)
         sys.exit(1)
 
@@ -35,7 +35,7 @@ def build() -> None:
     print("==================================================")
 
     base_dir = Path(__file__).resolve().parent
-    exe_name = "FusdoManager"
+    exe_name = "FusdoManager_v3"
     dist_root = base_dir / "dist"
     legacy_onefile_exe = dist_root / f"{exe_name}.exe"
     onedir_folder = dist_root / exe_name
@@ -65,7 +65,6 @@ def build() -> None:
         "--windowed",
         "--noconfirm",
         "--clean",
-        "--uac-admin",
         "--exclude-module=customtkinter",
         "--exclude-module=pynput",
         "--exclude-module=PIL",
@@ -98,7 +97,7 @@ def build() -> None:
         print(f" Taille totale du dossier : {size_mb:.2f} Mo")
         print("==================================================")
     else:
-        print("ERREUR : L'exécutable généré est introuvable dans dist/FusdoManager/", file=sys.stderr)
+        print(f"ERREUR : L'exécutable généré est introuvable dans dist/{exe_name}/", file=sys.stderr)
         sys.exit(1)
 
 
