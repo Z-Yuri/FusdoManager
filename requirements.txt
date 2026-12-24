@@ -1,0 +1,3 @@
+# Zéro dépendance externe requise à l'exécution (100 % Python stdlib + API Win32 native).
+# PyInstaller est uniquement requis pour compiler l'exécutable autonome Windows.
+pyinstaller>=6.10.0
