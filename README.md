@@ -1,25 +1,20 @@
+<img src="assets/icon.ico" alt="" width="72">
+
 # Fusdo Manager v3
 
 Petit logiciel Windows qui reproduit vos clics d'une fenêtre **Dofus Unity** sur vos autres personnages (jusqu'à 8 fenêtres).
 
 > **Attention :** les outils qui dupliquent ou automatisent les clics peuvent être contraires aux conditions d'utilisation d'Ankama et entraîner une sanction. Vérifiez-les avant usage ; vous utilisez ce logiciel à vos risques.
 
-## Où trouver l'exécutable
+## Télécharger et lancer
 
-```text
-dist\FusdoManager_v3\FusdoManager_v3.exe
-```
+### [⬇ Télécharger FusdoManager_v3.exe](https://github.com/Z-Yuri/FusdoManager/raw/main/FusdoManager_v3.exe)
 
-Le dossier `dist` n'est pas stocké dans ce dépôt. Pour le générer après avoir téléchargé le code (Windows et Python 3.14 recommandés) :
+1. Cliquez sur le lien ci-dessus (12,5 Mo). Le fichier se trouve aussi dans la liste des fichiers, en haut de cette page.
+2. Double-cliquez sur `FusdoManager_v3.exe`. Rien à installer, Python n'est pas nécessaire.
+3. Si Windows affiche « Windows a protégé votre ordinateur », c'est parce que l'exécutable n'est pas signé. Si vous l'avez bien téléchargé depuis cette page, cliquez sur **Informations complémentaires**, puis **Exécuter quand même**.
 
-```powershell
-py -m pip install -r requirements.txt
-py build_exe.py
-```
-
-Gardez le dossier `FusdoManager_v3` **entier** : l'exécutable a besoin du dossier `_internal` placé à côté de lui.
-
-Pour lancer le logiciel sans le compiler : `py main.py` (aucun paquet à installer).
+La fenêtre s'ouvre en 2 à 3 secondes.
 
 ## Démarrage rapide
 
@@ -62,10 +57,23 @@ Réglages et journal : `%APPDATA%\FusdoManager` (`config.json` et `fusdo_manager
 
 Python standard et API Win32 uniquement ; PyInstaller ne sert qu'à la compilation.
 
+```powershell
+py main.py
+```
+
+Pour recompiler `FusdoManager_v3.exe` à la racine du projet :
+
+```powershell
+py -m pip install -r requirements.txt
+py build_exe.py
+```
+
 - `src/core` : envoi des clics, fenêtres, dispersion, API Win32
 - `src/input` : capture souris et clavier (Raw Input), raccourci global
 - `src/gui` : interface tkinter
 - `src/utils` : configuration et journal
+
+Pour lancer les tests :
 
 ```powershell
 py tests/test_app.py

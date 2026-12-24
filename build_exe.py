@@ -1,104 +1,71 @@
 """
-Script de compilation automatisé pour Fusdo Manager (mode dossier --onedir).
+Compile Fusdo Manager en un exécutable unique et autonome : FusdoManager_v3.exe.
 
-Avantages par rapport à l'ancien mode --onefile :
-- Démarrage instantané sans décompression dans %TEMP%\\_MEIxxxxxx à chaque ouverture
-- Réduction massive de la surcharge d'analyse heuristique en temps réel de Windows Defender
-- Vérification stricte qu'aucune ancienne instance de FusdoManager_v3.exe n'est verrouillée avant le build
+Le fichier est créé à la racine du projet, d'où il est versionné et téléchargeable depuis GitHub.
+Il embarque Python et l'interface : rien d'autre n'est nécessaire sur le PC.
 """
 
 import os
 from pathlib import Path
-import shutil
 import sys
+import tempfile
+
 import PyInstaller.__main__
+
+EXE_NAME = "FusdoManager_v3"
+EXCLUDED_MODULES = (
+    "customtkinter",
+    "pynput",
+    "PIL",
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "scipy",
+    "psutil",
+    "sqlite3",
+    "unittest",
+    "pydoc",
+    "xmlrpc",
+)
 
 
 def _ensure_not_locked(file_path: Path) -> None:
-    """Vérifie qu'un exécutable existant peut être remplacé (échoue explicitement s'il est en cours d'exécution)."""
+    """Échoue explicitement si l'exécutable à remplacer est en cours d'utilisation."""
     if not file_path.exists():
         return
     try:
         with open(file_path, "a+b"):
             pass
     except PermissionError:
-        print("==================================================", file=sys.stderr)
-        print(f" ERREUR : Le fichier '{file_path}' est verrouillé !", file=sys.stderr)
-        print(" Fermez d'abord FusdoManager_v3.exe avant de recompiler.", file=sys.stderr)
-        print("==================================================", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(f"ERREUR : fermez d'abord {file_path.name} avant de recompiler.")
 
 
 def build() -> None:
-    print("==================================================")
-    print("   Compilation de Fusdo Manager (--onedir .exe)   ")
-    print("==================================================")
-
     base_dir = Path(__file__).resolve().parent
-    exe_name = "FusdoManager_v3"
-    dist_root = base_dir / "dist"
-    legacy_onefile_exe = dist_root / f"{exe_name}.exe"
-    onedir_folder = dist_root / exe_name
-    onedir_exe = onedir_folder / f"{exe_name}.exe"
-    build_path = base_dir / "build"
-    spec_file = base_dir / f"{exe_name}.spec"
+    icon = base_dir / "assets" / "icon.ico"
+    target = base_dir / f"{EXE_NAME}.exe"
+    _ensure_not_locked(target)
 
-    # 1. Vérification stricte qu'aucun ancien binaire n'est ouvert
-    _ensure_not_locked(legacy_onefile_exe)
-    _ensure_not_locked(onedir_exe)
+    # Compilation dans un dossier temporaire du projet : l'exécutable actuel n'est remplacé qu'en cas de succès
+    with tempfile.TemporaryDirectory(prefix="build_", dir=base_dir, ignore_cleanup_errors=True) as tmp:
+        PyInstaller.__main__.run(
+            [
+                str(base_dir / "main.py"),
+                f"--name={EXE_NAME}",
+                "--onefile",
+                "--windowed",
+                "--noconfirm",
+                f"--icon={icon}",
+                f"--add-data={icon}{os.pathsep}assets",
+                f"--distpath={tmp}/dist",
+                f"--workpath={tmp}/work",
+                f"--specpath={tmp}",
+                *(f"--exclude-module={name}" for name in EXCLUDED_MODULES),
+            ]
+        )
+        os.replace(Path(tmp) / "dist" / target.name, target)
 
-    # 2. Suppression propre de l'ancien binaire --onefile obsolète s'il existe encore
-    if legacy_onefile_exe.is_file():
-        legacy_onefile_exe.unlink()
-        print(f"Ancien exécutable onefile supprimé : {legacy_onefile_exe}")
-
-    if onedir_folder.is_dir():
-        shutil.rmtree(onedir_folder)
-
-    if build_path.is_dir():
-        shutil.rmtree(build_path)
-
-    args = [
-        str(base_dir / "main.py"),
-        f"--name={exe_name}",
-        "--onedir",
-        "--windowed",
-        "--noconfirm",
-        "--clean",
-        "--exclude-module=customtkinter",
-        "--exclude-module=pynput",
-        "--exclude-module=PIL",
-        "--exclude-module=matplotlib",
-        "--exclude-module=numpy",
-        "--exclude-module=pandas",
-        "--exclude-module=scipy",
-        "--exclude-module=psutil",
-        "--exclude-module=sqlite3",
-        "--exclude-module=unittest",
-        "--exclude-module=pydoc",
-        "--exclude-module=xmlrpc",
-    ]
-
-    print("Lancement de PyInstaller...")
-    PyInstaller.__main__.run(args)
-
-    # Nettoyage des fichiers temporaires de build
-    if build_path.is_dir():
-        shutil.rmtree(build_path, ignore_errors=True)
-    if spec_file.is_file():
-        spec_file.unlink(missing_ok=True)
-
-    if onedir_exe.is_file():
-        total_bytes = sum(p.stat().st_size for p in onedir_folder.rglob("*") if p.is_file())
-        size_mb = total_bytes / (1024 * 1024)
-        print("==================================================")
-        print(" SUCCÈS : Dossier exécutable généré et nettoyé !")
-        print(f" Exécutable : {onedir_exe}")
-        print(f" Taille totale du dossier : {size_mb:.2f} Mo")
-        print("==================================================")
-    else:
-        print(f"ERREUR : L'exécutable généré est introuvable dans dist/{exe_name}/", file=sys.stderr)
-        sys.exit(1)
+    print(f"SUCCÈS : {target} ({target.stat().st_size / (1024 * 1024):.1f} Mo)")
 
 
 if __name__ == "__main__":

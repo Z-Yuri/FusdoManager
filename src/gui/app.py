@@ -9,7 +9,9 @@ Garanties performance & architecture :
 - **Sélecteur complet des touches sans doublons** + changement à chaud de la touche globale `F1..F12`.
 """
 
+from pathlib import Path
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -24,6 +26,10 @@ from ..utils.config import VALID_COMBO_KEYS, VALID_TOGGLE_KEYS, ConfigManager
 from ..utils.logger import get_logger
 
 logger = get_logger("gui")
+
+# Racine des ressources : dossier d'extraction de l'exécutable autonome, sinon racine du projet
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+ICON_PATH = RESOURCE_DIR / "assets" / "icon.ico"
 
 # Palette sombre moderne (style Windows 11 / Catppuccin Mocha)
 CLR_BG_ROOT = "#11111b"
@@ -83,6 +89,10 @@ class FusdoApp(tk.Tk):
 
         self.title("Fusdo Manager v3 — Auto-Follow Multi-Comptes Dofus Unity")
         self.configure(bg=CLR_BG_ROOT)
+        try:
+            self.iconbitmap(default=str(ICON_PATH))
+        except tk.TclError:
+            logger.warning("Icône introuvable ou illisible : %s", ICON_PATH)
         self._apply_dpi_and_geometry()
         self._configure_styles()
 
